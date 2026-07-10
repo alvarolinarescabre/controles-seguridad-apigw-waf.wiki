@@ -55,60 +55,8 @@ Resources:
       EnableDnsSupport: true
       EnableDnsHostnames: true
 
-  ConfigBucket:
-    Type: 'AWS::S3::Bucket'
-    Properties:
-      BucketEncryption:
-        ServerSideEncryptionConfiguration:
-          - ServerSideEncryptionByDefault: { SSEAlgorithm: 'AES256' }
-
-  ConfigBucketPolicy:
-    Type: 'AWS::S3::BucketPolicy'
-    Properties:
-      Bucket: !Ref ConfigBucket
-      PolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal: { Service: 'config.amazonaws.com' }
-            Action: 's3:PutObject'
-            Resource: !Sub '${ConfigBucket.Arn}/*'
-            Condition:
-              StringEquals: { 's3:x-amz-acl': 'bucket-owner-full-control' }
-          - Effect: Allow
-            Principal: { Service: 'config.amazonaws.com' }
-            Action: 's3:GetBucketAcl'
-            Resource: !GetAtt ConfigBucket.Arn
-
-  ConfigRole:
-    Type: 'AWS::IAM::Role'
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal: { Service: 'config.amazonaws.com' }
-            Action: 'sts:AssumeRole'
-      ManagedPolicyArns:
-        - 'arn:aws:iam::aws:policy/service-role/AWS_ConfigRole'
-
-  ConfigRecorder:
-    Type: 'AWS::Config::ConfigurationRecorder'
-    Properties:
-      Name: 'Modulo13-Recorder'
-      RoleARN: !GetAtt ConfigRole.Arn
-      RecordingGroup:
-        AllSupported: true
-        IncludeGlobalResourceTypes: false
-
-  DeliveryChannel:
-    Type: 'AWS::Config::DeliveryChannel'
-    Properties:
-      S3BucketName: !Ref ConfigBucket
-
   ReglaSshRestringido:
     Type: 'AWS::Config::ConfigRule'
-    DependsOn: ConfigRecorder
     Properties:
       ConfigRuleName: 'Modulo13-restricted-ssh'
       Source:
