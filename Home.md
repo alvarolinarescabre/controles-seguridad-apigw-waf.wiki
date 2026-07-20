@@ -1,4 +1,4 @@
-# Práctica – Protección de API Gateway con WAF, CloudFront y Lambda Authorizer
+# Protección de API Gateway con WAF, CloudFront y Lambda Authorizer
 
 ## Objetivos
 
