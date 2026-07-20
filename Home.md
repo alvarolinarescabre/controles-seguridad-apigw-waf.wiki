@@ -1,206 +1,226 @@
-# Controles de Seguridad AWS Config — Cumplimiento Continuo con Remediación Automática
+# Práctica – Protección de API Gateway con WAF, CloudFront y Lambda Authorizer
 
-## Objetivo
+## Objetivos
 
-GuardDuty detecta amenazas; Inspector detecta vulnerabilidades de software; **Config detecta configuraciones que se desvían de tu política** — un bucket S3 que alguien hizo público sin querer, un Security Group con el puerto 22 abierto a `0.0.0.0/0`. Vas a desplegar una regla de Config que vigila continuamente esto último, provocar la infracción a propósito, y dejar que se remedie sola — sin que nadie tenga que estar mirando un dashboard.
+Al finalizar esta práctica serás capaz de:
 
-## Config frente al resto de la familia de seguridad (ya completa)
-
-| Servicio | Qué vigila | Cuándo actúa |
-|---|---|---|
-| GuardDuty | Comportamiento/amenazas activas | En tiempo real, ante actividad sospechosa |
-| Inspector | Vulnerabilidades de software conocidas | Continuamente, contra bases de datos de CVEs |
-| **Config** | **Desviaciones de configuración respecto a una regla que tú defines** | **En cuanto cualquier recurso cambia** |
-| Security Hub | Todo lo anterior, agregado y priorizado | Pasivo — solo consume |
-
-Config es el único de los cuatro que evalúa **tu propia definición de "correcto"**, no una base de datos de amenazas o CVEs mantenida por AWS — la regla que vas a desplegar (SSH abierto a internet) es una decisión de política tuya, no una firma de ataque conocida.
+- Proteger un API Gateway REGIONAL con AWS WAF a través de CloudFront
+- Identificar y limitar el consumo de clientes B2B con API Keys + Usage Plans
+- Evitar que un atacante se salte CloudFront invocando directamente el endpoint `execute-api`, usando un Lambda Authorizer con header secreto
+- Diagnosticar los fallos más comunes en esta arquitectura (403 inesperados, WebACL en la región equivocada, headers no reenviados por CloudFront)
 
 ## Arquitectura
 
 ```
-   Cualquier cambio en un Security Group
-              │
-              ▼
-   AWS Config Recorder (detecta el cambio)
-              │
-              ▼
-   Config Rule: restricted-ssh
-   (¿el puerto 22 esta abierto a 0.0.0.0/0?)
-              │
-        NON_COMPLIANT
-              │
-              ▼
-   Remediation Action (SSM Automation Document)
-   → revoca automaticamente la regla de ingress ofensiva
+Partner ──HTTPS──▶ CloudFront ──▶ WAF (WebACL)
+                        │
+                        ▼
+              API Gateway REGIONAL (eu-west-1)
+                        │
+              Lambda Authorizer (valida header secreto)
+                        │
+                        ▼
+                 Lambda backend (demo)
 ```
 
 ## Prerrequisitos
 
-- AWS CLI configurado, región `eu-west-1`.
+- AWS CLI configurado, región por defecto `eu-west-1`
+- Permisos para CloudFormation, API Gateway, Lambda, CloudFront, WAFv2, IAM
+- `openssl` disponible en tu shell (para generar el secreto)
 
-## Paso 1: Despliega el Config Recorder, la regla, y la remediación automática
+## Fase 0 – Backend de práctica (eu-west-1)
 
-Guarda como `modulo13-aws-config.yaml`:
+Despliega un API Gateway REGIONAL con un Lambda backend simple que simula tu "API de partners".
 
-```yaml
-AWSTemplateFormatVersion: '2010-09-09'
-Description: 'Modulo 13 - AWS Config - cumplimiento continuo con remediacion automatica'
+```bash
+aws cloudformation deploy \
+  --template-file 00-backend-eu-west-1.yaml \
+  --stack-name practica-waf-backend \
+  --region eu-west-1 \
+  --capabilities CAPABILITY_IAM
+```
 
-Resources:
+Comprueba el endpoint directo (aún sin proteger):
 
-  ConfigVpc:
-    Type: 'AWS::EC2::VPC'
-    Properties:
-      CidrBlock: '10.180.0.0/16'
-      EnableDnsSupport: true
-      EnableDnsHostnames: true
+```bash
+DIRECT_URL=$(aws cloudformation describe-stacks \
+  --stack-name practica-waf-backend \
+  --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='InvokeUrlDirect'].OutputValue" \
+  --output text)
 
-  ReglaSshRestringido:
-    Type: 'AWS::Config::ConfigRule'
-    Properties:
-      ConfigRuleName: 'Modulo13-restricted-ssh'
-      Source:
-        Owner: 'AWS'
-        SourceIdentifier: 'INCOMING_SSH_DISABLED'
-      Scope:
-        ComplianceResourceTypes:
-          - 'AWS::EC2::SecurityGroup'
+echo $DIRECT_URL
+curl -i "$DIRECT_URL"
+```
 
-  RemediacionRole:
-    Type: 'AWS::IAM::Role'
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal: { Service: 'ssm.amazonaws.com' }
-            Action: 'sts:AssumeRole'
-      Policies:
-        - PolicyName: 'RemediarSG'
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action:
-                  - 'ec2:RevokeSecurityGroupIngress'
-                  - 'ec2:DescribeSecurityGroups'
-                Resource: '*'
+**Resultado esperado:** `403 Forbidden` — el método exige API Key (`ApiKeyRequired: true`) y aún no tienes ninguna.
 
-  RemediacionAutomatica:
-    Type: 'AWS::Config::RemediationConfiguration'
-    Properties:
-      ConfigRuleName: !Ref ReglaSshRestringido
-      TargetType: 'SSM_DOCUMENT'
-      TargetId: 'AWS-DisablePublicAccessForSecurityGroup'
-      TargetVersion: '1'
-      Automatic: true
-      MaximumAutomaticAttempts: 3
-      RetryAttemptSeconds: 60
-      Parameters:
-        GroupId:
-          ResourceValue:
-            Value: 'RESOURCE_ID'
-        AutomationAssumeRole:
-          StaticValue:
-            Values: [ !GetAtt RemediacionRole.Arn ]
+## Fase 1 – WAF en us-east-1
 
-  SgDePrueba:
-    Type: 'AWS::EC2::SecurityGroup'
-    Properties:
-      GroupDescription: 'SG de prueba - inicialmente sin reglas ofensivas'
-      VpcId: !Ref ConfigVpc
+```bash
+aws cloudformation deploy \
+  --template-file 01-waf-us-east-1.yaml \
+  --stack-name practica-waf-acl \
+  --region us-east-1 \
+  --parameter-overrides AllowedDomain=dxxxxxxxxxxxxx.cloudfront.net RateLimitPerIP=2000
+```
 
-Outputs:
-  SgDePruebaId:
-    Value: !GetAtt SgDePrueba.GroupId
-  ConfigRuleName:
-    Value: !Ref ReglaSshRestringido
+> **Nota:** el valor real de `AllowedDomain` (tu dominio de CloudFront) no lo sabrás hasta después de desplegar la Fase 2. Para esta primera pasada usa un placeholder; lo actualizarás al final del ejercicio (ver sección de "Cierre del círculo").
+
+Guarda el ARN del WebACL:
+
+```bash
+WEBACL_ARN=$(aws cloudformation describe-stacks \
+  --stack-name practica-waf-acl \
+  --region us-east-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='WebACLArn'].OutputValue" \
+  --output text)
+
+echo $WEBACL_ARN
+```
+
+## Fase 2 – CloudFront + Authorizer + Usage Plan (eu-west-1)
+
+Genera el secreto de origen:
+
+```bash
+SECRET=$(openssl rand -hex 32)
 ```
 
 Despliega:
 
 ```bash
 aws cloudformation deploy \
-  --template-file modulo13-aws-config.yaml \
-  --stack-name Modulo13-AWSConfig \
+  --template-file 02-cloudfront-authorizer-eu-west-1.yaml \
+  --stack-name practica-waf-edge \
+  --region eu-west-1 \
   --capabilities CAPABILITY_IAM \
+  --parameter-overrides \
+      WebACLArn=$WEBACL_ARN \
+      OriginSecretHeaderValue=$SECRET
+```
+
+> El despliegue de CloudFront tarda entre 5 y 15 minutos en propagar (`Status: InProgress` → `Deployed`). Aprovecha este tiempo para revisar el código del Lambda Authorizer en la plantilla y entender qué valida.
+
+## Fase 3 – Asociar el Authorizer al método
+
+El Authorizer se crea pero no se asocia automáticamente (a propósito, para no romper métodos existentes en un API real). Tócalo manualmente:
+
+```bash
+API_ID=$(aws cloudformation describe-stacks \
+  --stack-name practica-waf-backend --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='ApiId'].OutputValue" --output text)
+
+RESOURCE_ID=$(aws cloudformation describe-stacks \
+  --stack-name practica-waf-backend --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='ResourceId'].OutputValue" --output text)
+
+AUTHORIZER_ID=$(aws cloudformation describe-stacks \
+  --stack-name practica-waf-edge --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='AuthorizerId'].OutputValue" --output text)
+
+aws apigateway update-method \
+  --rest-api-id $API_ID \
+  --resource-id $RESOURCE_ID \
+  --http-method GET \
+  --region eu-west-1 \
+  --patch-operations \
+      op=replace,path=/authorizationType,value=CUSTOM \
+      op=replace,path=/authorizerId,value=$AUTHORIZER_ID
+
+aws apigateway create-deployment \
+  --rest-api-id $API_ID \
+  --stage-name prod \
   --region eu-west-1
 ```
 
-⏱️ Config tarda unos minutos en hacer su primera evaluación completa tras activarse.
+## Validación
 
-## Paso 2: Confirma que el Security Group empieza como conforme (COMPLIANT)
-
-```bash
-SG_ID=$(aws cloudformation describe-stacks \
-  --stack-name Modulo13-AWSConfig --region eu-west-1 \
-  --query "Stacks[0].Outputs[?OutputKey=='SgDePruebaId'].OutputValue" --output text)
-
-aws configservice get-compliance-details-by-resource \
-  --resource-type 'AWS::EC2::SecurityGroup' \
-  --resource-id "$SG_ID" \
-  --region eu-west-1 \
-  --query "EvaluationResults[].{Regla:EvaluationResultIdentifier.EvaluationResultQualifier.ConfigRuleName,Estado:ComplianceType}"
-```
-
-## Paso 3: Provoca la infracción a propósito
+**1. Bypass bloqueado (endpoint directo, sin CloudFront):**
 
 ```bash
-echo "Infraccion introducida a las $(date +%H:%M:%S)"
+DIRECT_URL=$(aws cloudformation describe-stacks \
+  --stack-name practica-waf-edge --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='DirectEndpointForBypassTest'].OutputValue" --output text)
 
-aws ec2 authorize-security-group-ingress \
-  --group-id "$SG_ID" \
-  --protocol tcp --port 22 --cidr 0.0.0.0/0 \
-  --region eu-west-1
+curl -i "$DIRECT_URL"
 ```
+→ Esperado: `403` (el Authorizer deniega porque falta `X-Origin-Verify`)
 
-## Paso 4: Observa cómo Config lo detecta y se remedia solo
+**2. Acceso correcto vía CloudFront + API Key:**
 
 ```bash
-while true; do
-  ESTADO=$(aws configservice get-compliance-details-by-resource \
-    --resource-type 'AWS::EC2::SecurityGroup' \
-    --resource-id "$SG_ID" --region eu-west-1 \
-    --query "EvaluationResults[0].ComplianceType" --output text)
-  echo "$(date +%H:%M:%S) - Estado de cumplimiento: $ESTADO"
-  if [ "$ESTADO" == "COMPLIANT" ]; then
-    echo "Remediado automaticamente a las $(date +%H:%M:%S)"
-    break
-  fi
-  sleep 30
-done
+CF_URL=$(aws cloudformation describe-stacks \
+  --stack-name practica-waf-edge --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='CloudFrontDomain'].OutputValue" --output text)
+
+PARTNER_A_KEY_ID=$(aws cloudformation describe-stacks \
+  --stack-name practica-waf-edge --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='PartnerAKeyId'].OutputValue" --output text)
+
+PARTNER_A_KEY_VALUE=$(aws apigateway get-api-key \
+  --api-key $PARTNER_A_KEY_ID --include-value --region eu-west-1 \
+  --query "value" --output text)
+
+curl -i -H "x-api-key: $PARTNER_A_KEY_VALUE" "$CF_URL"
 ```
+→ Esperado: `200` con el JSON del backend
 
-> Config no evalúa instantáneamente ante cada cambio — normalmente tarda entre 1 y varios minutos en detectar la desviación, y la remediación automática tiene su propio ciclo de reintento (`RetryAttemptSeconds: 60`). Ten paciencia con este bucle, puede tardar varios minutos en completar el ciclo entero.
-
-## Paso 5: Confirma que la regla de ingress ofensiva desapareció
+**3. Acceso vía CloudFront SIN API Key:**
 
 ```bash
-aws ec2 describe-security-groups --group-ids "$SG_ID" --region eu-west-1 \
-  --query "SecurityGroups[0].IpPermissions"
+curl -i "$CF_URL"
 ```
+→ Esperado: `403` (Usage Plan exige API Key)
 
-No debe aparecer ninguna regla con puerto 22 abierto a `0.0.0.0/0` — Config la revocó automáticamente sin que nadie tuviera que responder a una alerta a las 3 AM.
+## Cierre del círculo (opcional pero recomendado)
 
-## Paso 6: Consulta el historial completo de remediaciones ejecutadas
+Ahora que conoces el dominio real de CloudFront, actualiza el WebACL para que la regla `EnforceHostHeader` apunte a él de verdad:
 
 ```bash
-aws configservice describe-remediation-execution-status \
-  --config-rule-name 'Modulo13-restricted-ssh' \
-  --region eu-west-1 \
-  --query "RemediationExecutionStatuses[].{Recurso:ResourceKey.resourceId,Estado:State,Pasos:StepDetails}"
+CF_DOMAIN=$(aws cloudformation describe-stacks \
+  --stack-name practica-waf-edge --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='CloudFrontDomain'].OutputValue" --output text \
+  | sed -E 's|https://([^/]+)/.*|\1|')
+
+aws cloudformation deploy \
+  --template-file 01-waf-us-east-1.yaml \
+  --stack-name practica-waf-acl \
+  --region us-east-1 \
+  --parameter-overrides AllowedDomain=$CF_DOMAIN RateLimitPerIP=2000
 ```
 
-## Paso 7: Limpieza
+## Troubleshooting común
+
+| Síntoma | Causa probable | Solución |
+|---|---|---|
+| `403` incluso con API Key correcta | El Authorizer con `AuthorizerResultTtlInSeconds: 0` sigue en caché de una versión anterior del código | Verifica logs en CloudWatch (`/aws/lambda/practica-waf-origin-check-authorizer`) |
+| CloudFront responde `502/504` | El `OriginRequestPolicy` no reenvía el header `x-api-key`, o el `CachePolicy` está cacheando una respuesta 403 antigua | Confirma que usas `Managed-AllViewerExceptHostHeader`; invalida caché si hace falta |
+| Deploy del WAF falla con `InvalidParameterException` sobre `Scope` | Intentaste desplegar el stack de WAF en una región distinta de `us-east-1` | El WebACL de scope `CLOUDFRONT` **solo** se puede crear en `us-east-1`, aunque el resto esté en `eu-west-1` |
+| `update-method` da `NotFoundException` | `API_ID` o `RESOURCE_ID` vacíos porque el stack de la Fase 0 no terminó de desplegar | Revisa `aws cloudformation describe-stacks --stack-name practica-waf-backend` y espera `CREATE_COMPLETE` |
+| El bypass directo NO se bloquea | Olvidaste el paso de la Fase 3 (asociar el Authorizer al método) | Repite `update-method` + `create-deployment` |
+
+## Cleanup (obligatorio)
+
+Borra los stacks en **orden inverso** al despliegue:
 
 ```bash
-aws cloudformation delete-stack --stack-name Modulo13-AWSConfig --region eu-west-1
-aws cloudformation wait stack-delete-complete --stack-name Modulo13-AWSConfig --region eu-west-1
+aws cloudformation delete-stack --stack-name practica-waf-edge --region eu-west-1
+aws cloudformation wait stack-delete-complete --stack-name practica-waf-edge --region eu-west-1
+
+aws cloudformation delete-stack --stack-name practica-waf-acl --region us-east-1
+aws cloudformation wait stack-delete-complete --stack-name practica-waf-acl --region us-east-1
+
+aws cloudformation delete-stack --stack-name practica-waf-backend --region eu-west-1
+aws cloudformation wait stack-delete-complete --stack-name practica-waf-backend --region eu-west-1
 ```
 
-> Si el `delete-stack` falla porque el bucket de Config tiene objetos dentro (los snapshots de configuración que Config fue guardando), vacíalo primero: `aws s3 rm s3://<nombre-del-bucket> --recursive --region eu-west-1`.
+> La distribución de CloudFront puede tardar varios minutos en deshabilitarse antes de poder eliminarse del todo; si el delete del stack `practica-waf-edge` se queda colgado, es normal — espera.
 
-## Por qué la remediación automática no siempre es la respuesta correcta
+## Preguntas para el alumno (evaluación)
 
-Revocar automáticamente una regla de Security Group es de bajo riesgo — en el peor caso, alguien pierde acceso legítimo temporalmente y lo restaura a mano. Pero no todas las remediaciones automáticas son igual de seguras: terminar automáticamente una instancia "no conforme", por ejemplo, puede destruir producción por un falso positivo. La decisión de qué reglas llevan `Automatic: true` frente a cuáles solo generan una alerta para revisión humana es en sí misma una decisión de diseño de seguridad — no automatices lo que no puedas permitirte que se ejecute mal.
-
+1. ¿Por qué el WebACL de CloudFront debe crearse en `us-east-1` aunque el resto de la infraestructura esté en `eu-west-1`?
+2. ¿Por qué una API Key **no** es un mecanismo de autenticación fuerte, y qué la complementa aquí?
+3. Si quisieras que el Lambda Authorizer valide un JWT por partner en vez de un secreto compartido, ¿qué cambiarías en el código del Authorizer?
+4. ¿Qué pasaría si `AuthorizerResultTtlInSeconds` estuviera a 300 en vez de 0, y rotases el secreto sin esperar ese tiempo?
