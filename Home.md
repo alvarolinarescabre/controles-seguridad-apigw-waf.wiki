@@ -758,6 +758,28 @@ curl -i -H "Host: otro-dominio-falso.com" -H "x-api-key: $PARTNER_A_KEY_VALUE" "
 Borra los stacks en **orden inverso** al despliegue:
 
 ```bash
+API_ID=$(aws cloudformation describe-stacks \
+  --stack-name practica-waf-backend --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='ApiId'].OutputValue" --output text)
+
+RESOURCE_ID=$(aws cloudformation describe-stacks \
+  --stack-name practica-waf-backend --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='ResourceId'].OutputValue" --output text)
+
+aws apigateway update-method \
+  --rest-api-id $API_ID \
+  --resource-id $RESOURCE_ID \
+  --http-method GET \
+  --region eu-west-1 \
+  --patch-operations \
+      op=replace,path=/authorizationType,value=NONE \
+      op=remove,path=/authorizerId
+
+aws apigateway create-deployment \
+  --rest-api-id $API_ID \
+  --stage-name prod \
+  --region eu-west-1
+
 aws cloudformation delete-stack --stack-name practica-waf-edge --region eu-west-1
 aws cloudformation wait stack-delete-complete --stack-name practica-waf-edge --region eu-west-1
 
