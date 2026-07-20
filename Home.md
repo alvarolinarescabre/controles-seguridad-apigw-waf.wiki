@@ -703,7 +703,7 @@ DIRECT_URL=$(aws cloudformation describe-stacks \
 
 curl -i "$DIRECT_URL"
 ```
-→ Esperado: `403` (el Authorizer deniega porque falta `X-Origin-Verify`)
+→ Esperado: `401` (el Authorizer deniega porque falta `X-Origin-Verify`)
 
 **2. Acceso correcto vía CloudFront + API Key:**
 
