@@ -486,7 +486,12 @@ Resources:
           import os
 
           def handler(event, context):
-              headers = event.get("headers", {}) or {}
+              # IMPORTANTE: en API REST (v1) los headers del evento conservan
+              # el case original (p.ej. "X-Origin-Verify"), a diferencia de
+              # API HTTP (v2) que los normaliza a minúsculas. Normalizamos
+              # nosotros mismos para no depender de cómo llegue el header.
+              raw_headers = event.get("headers", {}) or {}
+              headers = {k.lower(): v for k, v in raw_headers.items()}
               incoming = headers.get("x-origin-verify", "")
               expected = os.environ["EXPECTED_SECRET"]
               effect = "Allow" if incoming == expected else "Deny"
