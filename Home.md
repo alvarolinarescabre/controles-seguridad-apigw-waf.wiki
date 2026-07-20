@@ -1,4 +1,4 @@
-# Control de Seguridad esProtección de API Gateway con WAF, CloudFront y Lambda Authorizer
+# Controles de Seguridad Protección de API Gateway con WAF, CloudFront y Lambda Authorizer
 
 Este documento es autocontenido: incluye las 3 plantillas CloudFormation en el
 orden exacto en que se despliegan, con los comandos y las señales explícitas de
@@ -703,7 +703,7 @@ DIRECT_URL=$(aws cloudformation describe-stacks \
 
 curl -i "$DIRECT_URL"
 ```
-→ Esperado: `403` (el Authorizer deniega porque falta `X-Origin-Verify`)
+→ Esperado: `401` (el `IdentitySource` `X-Origin-Verify` falta por completo, así que API Gateway responde directamente sin invocar el Lambda. El `403` solo aparece cuando el header SÍ está presente pero con un valor incorrecto, es decir, cuando el Lambda se ejecuta y devuelve `Deny` explícito)
 
 **2. Acceso correcto vía CloudFront + API Key:**
 
@@ -744,7 +744,9 @@ curl -i -H "Host: otro-dominio-falso.com" -H "x-api-key: $PARTNER_A_KEY_VALUE" "
 
 | Síntoma | Causa probable | Solución |
 |---|---|---|
+| `403` con body `{"Message":"User is not authorized to access this resource with an explicit deny in an identity-based policy"}` aunque el secreto coincide exactamente entre Lambda y CloudFront | **Bug de case-sensitivity**: en API REST (v1) el diccionario `event["headers"]` del Authorizer conserva el case original del header (`X-Origin-Verify`), a diferencia de API HTTP (v2) que lo normaliza a minúsculas. Si el código busca `headers.get("x-origin-verify")` en minúsculas, nunca encuentra la clave y siempre deniega, sin importar si el secreto es correcto | Normaliza las claves tú mismo antes de buscar: `headers = {k.lower(): v for k, v in raw_headers.items()}` |
 | `403` incluso con API Key correcta | Redeploy del Authorizer sin haber corrido la FASE 3 de nuevo | Revisa logs en CloudWatch `/aws/lambda/practica-waf-origin-check-authorizer` |
+| Al borrar `practica-waf-edge`: `Cannot delete authorizer... is referenced in method... HandlerErrorCode: AlreadyExists` | La FASE 3 asoció el Authorizer al método por CLI, fuera de CloudFormation; el stack no ve esa referencia | Ver "Paso 0" del Cleanup: revertir `authorizationType` a `NONE` en el método antes de borrar el stack |
 | CloudFront responde `502/504` | El `OriginRequestPolicy` no reenvía `x-api-key`, o hay una respuesta cacheada antigua | Confirma `Managed-AllViewerExceptHostHeader`; invalida caché si hace falta |
 | Deploy del WAF falla con `InvalidParameterException` sobre `Scope` | Intentaste desplegar `01-waf-us-east-1.yaml` en una región distinta de `us-east-1` | El WebACL de scope `CLOUDFRONT` **solo** se crea en `us-east-1` |
 | `EnforceHostHeader` no bloquea nada | Olvidaste la 🔁 FASE 2.5 (redeploy del WAF con `AllowedDomain` relleno) | Repite el bloque de la FASE 2.5 |
@@ -755,7 +757,17 @@ curl -i -H "Host: otro-dominio-falso.com" -H "x-api-key: $PARTNER_A_KEY_VALUE" "
 
 ## Cleanup (obligatorio)
 
-Borra los stacks en **orden inverso** al despliegue:
+⚠️ **Paso 0 — Desasocia el Authorizer del método antes de nada.**
+Como la FASE 3 asocia el Authorizer al método `GET /partners` por CLI (fuera
+de CloudFormation, a propósito), el stack `practica-waf-edge` no tiene
+visibilidad de esa referencia. Si intentas borrarlo directamente, fallará con:
+
+```
+Cannot delete authorizer 'practica-origin-check-authorizer', is referenced
+in method: GET//partners (Service: ApiGateway, Status Code: 409, HandlerErrorCode: AlreadyExists)
+```
+
+Revierte la asociación primero:
 
 ```bash
 API_ID=$(aws cloudformation describe-stacks \
@@ -773,13 +785,17 @@ aws apigateway update-method \
   --region eu-west-1 \
   --patch-operations \
       op=replace,path=/authorizationType,value=NONE \
-      op=remove,path=/authorizerId
+      op=replace,path=/authorizerId,value=""
 
 aws apigateway create-deployment \
   --rest-api-id $API_ID \
   --stage-name prod \
   --region eu-west-1
+```
 
+Ahora sí, borra los stacks en **orden inverso** al despliegue:
+
+```bash
 aws cloudformation delete-stack --stack-name practica-waf-edge --region eu-west-1
 aws cloudformation wait stack-delete-complete --stack-name practica-waf-edge --region eu-west-1
 
