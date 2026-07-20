@@ -32,6 +32,117 @@ Partner ──HTTPS──▶ CloudFront ──▶ WAF (WebACL)
 ## Fase 0 – Backend de práctica (eu-west-1)
 
 Despliega un API Gateway REGIONAL con un Lambda backend simple que simula tu "API de partners".
+```yaml
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  FASE 0 - Backend de práctica: API Gateway REGIONAL + Lambda simple.
+  Simula el "API de partners" que protegeremos en las fases siguientes.
+  Región: eu-west-1
+
+Resources:
+
+  PartnersFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  PartnersFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: practica-waf-partners-backend
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt PartnersFunctionRole.Arn
+      Timeout: 5
+      Code:
+        ZipFile: |
+          import json
+
+          def handler(event, context):
+              return {
+                  "statusCode": 200,
+                  "headers": {"Content-Type": "application/json"},
+                  "body": json.dumps({
+                      "message": "Acceso correcto al API de partners",
+                      "path": event.get("path"),
+                      "sourceIp": event.get("requestContext", {}).get("identity", {}).get("sourceIp")
+                  })
+              }
+
+  PartnersApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: practica-waf-partners-api
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  PartnersResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref PartnersApi
+      ParentId: !GetAtt PartnersApi.RootResourceId
+      PathPart: partners
+
+  PartnersMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref PartnersApi
+      ResourceId: !Ref PartnersResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      ApiKeyRequired: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PartnersFunction.Arn}/invocations
+
+  PartnersFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PartnersFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${PartnersApi}/*/*
+
+  PartnersDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: PartnersMethod
+    Properties:
+      RestApiId: !Ref PartnersApi
+
+  PartnersStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref PartnersApi
+      DeploymentId: !Ref PartnersDeployment
+      StageName: prod
+
+Outputs:
+  ApiId:
+    Value: !Ref PartnersApi
+    Export:
+      Name: practica-waf-api-id
+
+  ResourceId:
+    Value: !Ref PartnersResource
+    Export:
+      Name: practica-waf-resource-id
+
+  InvokeUrlDirect:
+    Description: Endpoint directo (SIN protección) - lo usaremos para demostrar el bypass
+    Value: !Sub https://${PartnersApi}.execute-api.${AWS::Region}.amazonaws.com/prod/partners
+```
+
+Despliegue
 
 ```bash
 aws cloudformation deploy \
@@ -51,12 +162,124 @@ DIRECT_URL=$(aws cloudformation describe-stacks \
   --output text)
 
 echo $DIRECT_URL
+
 curl -i "$DIRECT_URL"
 ```
 
 **Resultado esperado:** `403 Forbidden` — el método exige API Key (`ApiKeyRequired: true`) y aún no tienes ninguna.
 
 ## Fase 1 – WAF en us-east-1
+```yaml
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  WAF WebACL para proteger CloudFront delante de API Gateway (partners B2B).
+  DEBE desplegarse en us-east-1, independientemente de la región del resto de la infra.
+
+Parameters:
+  AllowedDomain:
+    Type: String
+    Description: Dominio custom que servirá CloudFront (para bloquear Host distintos)
+    Default: api.tudominio.com
+
+  RateLimitPerIP:
+    Type: Number
+    Description: Máximo de requests por IP en ventana de 5 minutos
+    Default: 2000
+
+Resources:
+
+  WebACL:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: partners-api-cloudfront-waf
+      Scope: CLOUDFRONT
+      DefaultAction:
+        Allow: {}
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: partners-api-cloudfront-waf
+
+      Rules:
+
+        # 1. Bloquear si el Host no es tu dominio custom (evita domain fronting)
+        - Name: EnforceHostHeader
+          Priority: 0
+          Action:
+            Block: {}
+          Statement:
+            NotStatement:
+              Statement:
+                ByteMatchStatement:
+                  FieldToMatch:
+                    SingleHeader:
+                      Name: host
+                  PositionalConstraint: EXACTLY
+                  SearchString: !Ref AllowedDomain
+                  TextTransformations:
+                    - Priority: 0
+                      Type: LOWERCASE
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: EnforceHostHeader
+
+        # 2. Rate limiting por IP (protección básica frente a abuso/DDoS L7)
+        - Name: RateLimitPerIP
+          Priority: 1
+          Action:
+            Block: {}
+          Statement:
+            RateBasedStatement:
+              Limit: !Ref RateLimitPerIP
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: RateLimitPerIP
+
+        # 3. Managed Rule Group: Core Rule Set (SQLi, XSS, patrones genéricos)
+        - Name: AWS-AWSManagedRulesCommonRuleSet
+          Priority: 2
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: AWS-AWSManagedRulesCommonRuleSet
+
+        # 4. Managed Rule Group: reputación de IPs conocidas maliciosas
+        - Name: AWS-AWSManagedRulesAmazonIpReputationList
+          Priority: 3
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesAmazonIpReputationList
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: AWS-AWSManagedRulesAmazonIpReputationList
+
+Outputs:
+  WebACLArn:
+    Description: ARN del WebACL - necesario para el stack de CloudFront (cross-region)
+    Value: !GetAtt WebACL.Arn
+    Export:
+      Name: partners-api-webacl-arn
+
+  WebACLId:
+    Value: !Ref WebACL
+    Export:
+      Name: partners-api-webacl-id
+```
+
+Despliegue
 
 ```bash
 aws cloudformation deploy \
@@ -86,6 +309,195 @@ Genera el secreto de origen:
 
 ```bash
 SECRET=$(openssl rand -hex 32)
+```
+
+```yaml
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  FASE 2 - CloudFront (con el dominio *.cloudfront.net, sin ACM/DNS custom para
+  agilizar la práctica) + Lambda Authorizer (header secreto) + Usage Plan + API Keys
+  de dos partners. Importa el ApiId de la Fase 0 automáticamente.
+  Región: eu-west-1
+
+Parameters:
+  StageName:
+    Type: String
+    Default: prod
+
+  WebACLArn:
+    Type: String
+    Description: ARN del WebACL de la Fase 1 (stack en us-east-1). Cópialo del Output.
+
+  OriginSecretHeaderValue:
+    Type: String
+    NoEcho: true
+    Description: Genera uno con - openssl rand -hex 32
+
+Resources:
+
+  UsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    Properties:
+      UsagePlanName: practica-waf-usage-plan
+      ApiStages:
+        - ApiId: !ImportValue practica-waf-api-id
+          Stage: !Ref StageName
+      Throttle:
+        RateLimit: 5
+        BurstLimit: 10
+      Quota:
+        Limit: 1000
+        Period: MONTH
+
+  PartnerAApiKey:
+    Type: AWS::ApiGateway::ApiKey
+    Properties:
+      Name: practica-partner-a-key
+      Enabled: true
+
+  PartnerAUsagePlanKey:
+    Type: AWS::ApiGateway::UsagePlanKey
+    Properties:
+      KeyId: !Ref PartnerAApiKey
+      KeyType: API_KEY
+      UsagePlanId: !Ref UsagePlan
+
+  PartnerBApiKey:
+    Type: AWS::ApiGateway::ApiKey
+    Properties:
+      Name: practica-partner-b-key
+      Enabled: true
+
+  PartnerBUsagePlanKey:
+    Type: AWS::ApiGateway::UsagePlanKey
+    Properties:
+      KeyId: !Ref PartnerBApiKey
+      KeyType: API_KEY
+      UsagePlanId: !Ref UsagePlan
+
+  # ── Lambda Authorizer: exige el header secreto que solo pondrá CloudFront ──
+  OriginCheckAuthorizerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  OriginCheckAuthorizerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: practica-waf-origin-check-authorizer
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt OriginCheckAuthorizerRole.Arn
+      Timeout: 5
+      Environment:
+        Variables:
+          EXPECTED_SECRET: !Ref OriginSecretHeaderValue
+      Code:
+        ZipFile: |
+          import os
+
+          def handler(event, context):
+              headers = event.get("headers", {}) or {}
+              incoming = headers.get("x-origin-verify", "")
+              expected = os.environ["EXPECTED_SECRET"]
+              effect = "Allow" if incoming == expected else "Deny"
+              return {
+                  "principalId": "cloudfront-origin",
+                  "policyDocument": {
+                      "Version": "2012-10-17",
+                      "Statement": [{
+                          "Action": "execute-api:Invoke",
+                          "Effect": effect,
+                          "Resource": event["methodArn"]
+                      }]
+                  }
+              }
+
+  OriginCheckAuthorizer:
+    Type: AWS::ApiGateway::Authorizer
+    Properties:
+      Name: practica-origin-check-authorizer
+      RestApiId: !ImportValue practica-waf-api-id
+      Type: REQUEST
+      IdentitySource: method.request.header.X-Origin-Verify
+      AuthorizerUri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${OriginCheckAuthorizerFunction.Arn}/invocations
+      AuthorizerResultTtlInSeconds: 0   # 0 en la práctica para ver cambios al instante; en producción sube esto
+
+  OriginCheckAuthorizerPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref OriginCheckAuthorizerFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub
+        - arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiId}/authorizers/${OriginCheckAuthorizer}
+        - ApiId: !ImportValue practica-waf-api-id
+
+  # ── CloudFront Distribution (dominio *.cloudfront.net, sin ACM) ──
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: Practica WAF - CloudFront delante del API de partners
+        WebACLId: !Ref WebACLArn
+        Origins:
+          - Id: apigw-origin
+            DomainName: !Sub
+              - ${ApiId}.execute-api.${AWS::Region}.amazonaws.com
+              - ApiId: !ImportValue practica-waf-api-id
+            OriginPath: !Sub /${StageName}
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols:
+                - TLSv1.2
+            OriginCustomHeaders:
+              - HeaderName: X-Origin-Verify
+                HeaderValue: !Ref OriginSecretHeaderValue
+        DefaultCacheBehavior:
+          TargetOriginId: apigw-origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+          CachedMethods:
+            - GET
+            - HEAD
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # Managed-CachingDisabled
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # Managed-AllViewerExceptHostHeader
+
+Outputs:
+  CloudFrontDomain:
+    Value: !Sub https://${CloudFrontDistribution.DomainName}/partners
+
+  DirectEndpointForBypassTest:
+    Description: Usa este endpoint para demostrar que sin CloudFront, el Authorizer bloquea
+    Value: !Sub
+      - https://${ApiId}.execute-api.${AWS::Region}.amazonaws.com/${StageName}/partners
+      - ApiId: !ImportValue practica-waf-api-id
+
+  PartnerAKeyId:
+    Value: !Ref PartnerAApiKey
+
+  PartnerBKeyId:
+    Value: !Ref PartnerBApiKey
+
+  AuthorizerId:
+    Value: !Ref OriginCheckAuthorizer
+    Description: Necesario en la Fase 3 para asociar el Authorizer al método GET /partners
 ```
 
 Despliega:
