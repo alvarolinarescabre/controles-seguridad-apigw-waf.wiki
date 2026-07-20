@@ -1,18 +1,22 @@
-# Protección de API Gateway con WAF, CloudFront y Lambda Authorizer
+# Control de Seguridad esProtección de API Gateway con WAF, CloudFront y Lambda Authorizer
+
+Este documento es autocontenido: incluye las 3 plantillas CloudFormation en el
+orden exacto en que se despliegan, con los comandos y las señales explícitas de
+**🔁 cuándo hay que volver a desplegar** una de ellas.
+
+---
 
 ## Objetivos
-
-Al finalizar esta práctica serás capaz de:
 
 - Proteger un API Gateway REGIONAL con AWS WAF a través de CloudFront
 - Identificar y limitar el consumo de clientes B2B con API Keys + Usage Plans
 - Evitar que un atacante se salte CloudFront invocando directamente el endpoint `execute-api`, usando un Lambda Authorizer con header secreto
-- Diagnosticar los fallos más comunes en esta arquitectura (403 inesperados, WebACL en la región equivocada, headers no reenviados por CloudFront)
+- Entender por qué el WAF de CloudFront exige `us-east-1` y cómo resolver la dependencia circular dominio↔WAF sin bloquear el despliegue
 
 ## Arquitectura
 
 ```
-Partner ──HTTPS──▶ CloudFront ──▶ WAF (WebACL)
+Partner ──HTTPS──▶ CloudFront ──▶ WAF (WebACL, us-east-1)
                         │
                         ▼
               API Gateway REGIONAL (eu-west-1)
@@ -27,11 +31,23 @@ Partner ──HTTPS──▶ CloudFront ──▶ WAF (WebACL)
 
 - AWS CLI configurado, región por defecto `eu-west-1`
 - Permisos para CloudFormation, API Gateway, Lambda, CloudFront, WAFv2, IAM
-- `openssl` disponible en tu shell (para generar el secreto)
+- `openssl` disponible en tu shell
 
-## Fase 0 – Backend de práctica (eu-west-1)
+## Mapa de despliegues (orden real)
 
-Despliega un API Gateway REGIONAL con un Lambda backend simple que simula tu "API de partners".
+| # | Plantilla | Región | Se despliega... |
+|---|---|---|---|
+| 1 | `00-backend` | `eu-west-1` | Una vez |
+| 2 | `01-waf` | `us-east-1` | **Dos veces** — 1ª sin dominio, 2ª (🔁) con el dominio real de CloudFront |
+| 3 | `02-cloudfront-authorizer` | `eu-west-1` | Una vez |
+| 4 | *(comandos CLI, sin plantilla)* | `eu-west-1` | Asociar el Authorizer al método |
+
+---
+
+## FASE 0 — Backend de práctica (`eu-west-1`)
+
+Un API Gateway REGIONAL con un Lambda backend simple que simula tu "API de partners".
+
 ```yaml
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
@@ -142,7 +158,7 @@ Outputs:
     Value: !Sub https://${PartnersApi}.execute-api.${AWS::Region}.amazonaws.com/prod/partners
 ```
 
-Despliegue
+Guarda lo de arriba como `00-backend-eu-west-1.yaml` y despliega:
 
 ```bash
 aws cloudformation deploy \
@@ -161,14 +177,19 @@ DIRECT_URL=$(aws cloudformation describe-stacks \
   --query "Stacks[0].Outputs[?OutputKey=='InvokeUrlDirect'].OutputValue" \
   --output text)
 
-echo $DIRECT_URL
-
 curl -i "$DIRECT_URL"
 ```
 
-**Resultado esperado:** `403 Forbidden` — el método exige API Key (`ApiKeyRequired: true`) y aún no tienes ninguna.
+**Resultado esperado:** `403 Forbidden` — el método exige API Key y aún no tienes ninguna.
 
-## Fase 1 – WAF en us-east-1
+---
+
+## FASE 1 — WAF en `us-east-1` (1er despliegue, SIN dominio)
+
+CloudFront todavía no existe, así que no tenemos su dominio. Esta plantilla lo
+contempla: si `AllowedDomain` va vacío, la regla `EnforceHostHeader` se omite
+automáticamente y el resto del WebACL se crea igual.
+
 ```yaml
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
@@ -178,13 +199,21 @@ Description: >
 Parameters:
   AllowedDomain:
     Type: String
-    Description: Dominio custom que servirá CloudFront (para bloquear Host distintos)
-    Default: api.tudominio.com
+    Description: >
+      Dominio de CloudFront a exigir en el header Host (ej. dxxxx.cloudfront.net
+      o tu dominio custom). Déjalo VACÍO en el primer despliegue si CloudFront aún
+      no existe: la regla EnforceHostHeader se omite automáticamente y el WebACL
+      se crea igualmente con el resto de reglas. Vuelve a desplegar este stack con
+      el valor relleno en cuanto tengas el dominio (ver FASE 2.5 más abajo).
+    Default: ''
 
   RateLimitPerIP:
     Type: Number
     Description: Máximo de requests por IP en ventana de 5 minutos
     Default: 2000
+
+Conditions:
+  HasAllowedDomain: !Not [!Equals [!Ref AllowedDomain, '']]
 
 Resources:
 
@@ -200,71 +229,113 @@ Resources:
         CloudWatchMetricsEnabled: true
         MetricName: partners-api-cloudfront-waf
 
-      Rules:
+      # NOTA: CloudFormation no garantiza que Fn::If + AWS::NoValue omitan un
+      # elemento suelto dentro de una lista (eso solo está soportado para
+      # propiedades). Por eso aquí se condiciona la lista Rules COMPLETA en dos
+      # variantes: con EnforceHostHeader (si AllowedDomain tiene valor) o sin ella
+      # (si está vacío). Es más verboso pero es el patrón fiable.
+      Rules: !If
+        - HasAllowedDomain
+        - # ── Variante CON regla de Host (AllowedDomain relleno) ──
+          - Name: EnforceHostHeader
+            Priority: 0
+            Action:
+              Block: {}
+            Statement:
+              NotStatement:
+                Statement:
+                  ByteMatchStatement:
+                    FieldToMatch:
+                      SingleHeader:
+                        Name: host
+                    PositionalConstraint: EXACTLY
+                    SearchString: !Ref AllowedDomain
+                    TextTransformations:
+                      - Priority: 0
+                        Type: LOWERCASE
+            VisibilityConfig:
+              SampledRequestsEnabled: true
+              CloudWatchMetricsEnabled: true
+              MetricName: EnforceHostHeader
 
-        # 1. Bloquear si el Host no es tu dominio custom (evita domain fronting)
-        - Name: EnforceHostHeader
-          Priority: 0
-          Action:
-            Block: {}
-          Statement:
-            NotStatement:
-              Statement:
-                ByteMatchStatement:
-                  FieldToMatch:
-                    SingleHeader:
-                      Name: host
-                  PositionalConstraint: EXACTLY
-                  SearchString: !Ref AllowedDomain
-                  TextTransformations:
-                    - Priority: 0
-                      Type: LOWERCASE
-          VisibilityConfig:
-            SampledRequestsEnabled: true
-            CloudWatchMetricsEnabled: true
-            MetricName: EnforceHostHeader
+          - Name: RateLimitPerIP
+            Priority: 1
+            Action:
+              Block: {}
+            Statement:
+              RateBasedStatement:
+                Limit: !Ref RateLimitPerIP
+                AggregateKeyType: IP
+            VisibilityConfig:
+              SampledRequestsEnabled: true
+              CloudWatchMetricsEnabled: true
+              MetricName: RateLimitPerIP
 
-        # 2. Rate limiting por IP (protección básica frente a abuso/DDoS L7)
-        - Name: RateLimitPerIP
-          Priority: 1
-          Action:
-            Block: {}
-          Statement:
-            RateBasedStatement:
-              Limit: !Ref RateLimitPerIP
-              AggregateKeyType: IP
-          VisibilityConfig:
-            SampledRequestsEnabled: true
-            CloudWatchMetricsEnabled: true
-            MetricName: RateLimitPerIP
+          - Name: AWS-AWSManagedRulesCommonRuleSet
+            Priority: 2
+            OverrideAction:
+              None: {}
+            Statement:
+              ManagedRuleGroupStatement:
+                VendorName: AWS
+                Name: AWSManagedRulesCommonRuleSet
+            VisibilityConfig:
+              SampledRequestsEnabled: true
+              CloudWatchMetricsEnabled: true
+              MetricName: AWS-AWSManagedRulesCommonRuleSet
 
-        # 3. Managed Rule Group: Core Rule Set (SQLi, XSS, patrones genéricos)
-        - Name: AWS-AWSManagedRulesCommonRuleSet
-          Priority: 2
-          OverrideAction:
-            None: {}
-          Statement:
-            ManagedRuleGroupStatement:
-              VendorName: AWS
-              Name: AWSManagedRulesCommonRuleSet
-          VisibilityConfig:
-            SampledRequestsEnabled: true
-            CloudWatchMetricsEnabled: true
-            MetricName: AWS-AWSManagedRulesCommonRuleSet
+          - Name: AWS-AWSManagedRulesAmazonIpReputationList
+            Priority: 3
+            OverrideAction:
+              None: {}
+            Statement:
+              ManagedRuleGroupStatement:
+                VendorName: AWS
+                Name: AWSManagedRulesAmazonIpReputationList
+            VisibilityConfig:
+              SampledRequestsEnabled: true
+              CloudWatchMetricsEnabled: true
+              MetricName: AWS-AWSManagedRulesAmazonIpReputationList
 
-        # 4. Managed Rule Group: reputación de IPs conocidas maliciosas
-        - Name: AWS-AWSManagedRulesAmazonIpReputationList
-          Priority: 3
-          OverrideAction:
-            None: {}
-          Statement:
-            ManagedRuleGroupStatement:
-              VendorName: AWS
-              Name: AWSManagedRulesAmazonIpReputationList
-          VisibilityConfig:
-            SampledRequestsEnabled: true
-            CloudWatchMetricsEnabled: true
-            MetricName: AWS-AWSManagedRulesAmazonIpReputationList
+        - # ── Variante SIN regla de Host (AllowedDomain vacío, CloudFront aún no existe) ──
+          - Name: RateLimitPerIP
+            Priority: 1
+            Action:
+              Block: {}
+            Statement:
+              RateBasedStatement:
+                Limit: !Ref RateLimitPerIP
+                AggregateKeyType: IP
+            VisibilityConfig:
+              SampledRequestsEnabled: true
+              CloudWatchMetricsEnabled: true
+              MetricName: RateLimitPerIP
+
+          - Name: AWS-AWSManagedRulesCommonRuleSet
+            Priority: 2
+            OverrideAction:
+              None: {}
+            Statement:
+              ManagedRuleGroupStatement:
+                VendorName: AWS
+                Name: AWSManagedRulesCommonRuleSet
+            VisibilityConfig:
+              SampledRequestsEnabled: true
+              CloudWatchMetricsEnabled: true
+              MetricName: AWS-AWSManagedRulesCommonRuleSet
+
+          - Name: AWS-AWSManagedRulesAmazonIpReputationList
+            Priority: 3
+            OverrideAction:
+              None: {}
+            Statement:
+              ManagedRuleGroupStatement:
+                VendorName: AWS
+                Name: AWSManagedRulesAmazonIpReputationList
+            VisibilityConfig:
+              SampledRequestsEnabled: true
+              CloudWatchMetricsEnabled: true
+              MetricName: AWS-AWSManagedRulesAmazonIpReputationList
 
 Outputs:
   WebACLArn:
@@ -277,21 +348,35 @@ Outputs:
     Value: !Ref WebACL
     Export:
       Name: partners-api-webacl-id
+
+  HostHeaderRuleStatus:
+    Description: Indica si la regla EnforceHostHeader quedó activa en este despliegue
+    Value: !If
+      - HasAllowedDomain
+      - !Sub 'ACTIVA - exige Host = ${AllowedDomain}'
+      - 'OMITIDA - AllowedDomain vacío, redeploy con el dominio de CloudFront cuando lo tengas'
 ```
 
-Despliegue
+Guarda lo de arriba como `01-waf-us-east-1.yaml` y despliega **sin** `AllowedDomain`:
 
 ```bash
 aws cloudformation deploy \
   --template-file 01-waf-us-east-1.yaml \
   --stack-name practica-waf-acl \
   --region us-east-1 \
-  --parameter-overrides AllowedDomain=dxxxxxxxxxxxxx.cloudfront.net RateLimitPerIP=2000
+  --parameter-overrides RateLimitPerIP=2000
 ```
 
-> **Nota:** el valor real de `AllowedDomain` (tu dominio de CloudFront) no lo sabrás hasta después de desplegar la Fase 2. Para esta primera pasada usa un placeholder; lo actualizarás al final del ejercicio (ver sección de "Cierre del círculo").
+Comprueba que la regla de Host quedó omitida (es lo esperado en este punto):
 
-Guarda el ARN del WebACL:
+```bash
+aws cloudformation describe-stacks \
+  --stack-name practica-waf-acl --region us-east-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='HostHeaderRuleStatus'].OutputValue" --output text
+# → OMITIDA - AllowedDomain vacío...
+```
+
+Guarda el ARN del WebACL, lo necesitas en la Fase 2:
 
 ```bash
 WEBACL_ARN=$(aws cloudformation describe-stacks \
@@ -303,13 +388,9 @@ WEBACL_ARN=$(aws cloudformation describe-stacks \
 echo $WEBACL_ARN
 ```
 
-## Fase 2 – CloudFront + Authorizer + Usage Plan (eu-west-1)
+---
 
-Genera el secreto de origen:
-
-```bash
-SECRET=$(openssl rand -hex 32)
-```
+## FASE 2 — CloudFront + Authorizer + Usage Plan (`eu-west-1`)
 
 ```yaml
 AWSTemplateFormatVersion: '2010-09-09'
@@ -500,7 +581,15 @@ Outputs:
     Description: Necesario en la Fase 3 para asociar el Authorizer al método GET /partners
 ```
 
-Despliega:
+Guarda lo de arriba como `02-cloudfront-authorizer-eu-west-1.yaml`.
+
+Genera el secreto de origen:
+
+```bash
+SECRET=$(openssl rand -hex 32)
+```
+
+Despliega, pasando el `WEBACL_ARN` que guardaste en la Fase 1:
 
 ```bash
 aws cloudformation deploy \
@@ -513,11 +602,55 @@ aws cloudformation deploy \
       OriginSecretHeaderValue=$SECRET
 ```
 
-> El despliegue de CloudFront tarda entre 5 y 15 minutos en propagar (`Status: InProgress` → `Deployed`). Aprovecha este tiempo para revisar el código del Lambda Authorizer en la plantilla y entender qué valida.
+> ⏳ La distribución de CloudFront tarda entre 5 y 15 minutos en propagar
+> (`Status: InProgress` → `Deployed`). Aprovecha este tiempo para revisar el
+> código del Lambda Authorizer y entender qué valida.
 
-## Fase 3 – Asociar el Authorizer al método
+---
 
-El Authorizer se crea pero no se asocia automáticamente (a propósito, para no romper métodos existentes en un API real). Tócalo manualmente:
+## 🔁 FASE 2.5 — REDESPLIEGUE del stack de la FASE 1 (ahora SÍ con dominio)
+
+**Esto es obligatorio si quieres que la regla `EnforceHostHeader` funcione de
+verdad.** Ahora que CloudFront ya existe, tienes su dominio real:
+
+```bash
+CF_DOMAIN=$(aws cloudformation describe-stacks \
+  --stack-name practica-waf-edge --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='CloudFrontDomain'].OutputValue" --output text \
+  | sed -E 's|https://([^/]+)/.*|\1|')
+
+echo $CF_DOMAIN
+```
+
+Vuelve a desplegar **el mismo stack `01-waf-us-east-1.yaml` de la Fase 1**
+(misma plantilla, mismo `--stack-name`), pero ahora **con** `AllowedDomain`:
+
+```bash
+aws cloudformation deploy \
+  --template-file 01-waf-us-east-1.yaml \
+  --stack-name practica-waf-acl \
+  --region us-east-1 \
+  --parameter-overrides AllowedDomain=$CF_DOMAIN RateLimitPerIP=2000
+```
+
+Verifica que ahora la regla quedó activa:
+
+```bash
+aws cloudformation describe-stacks \
+  --stack-name practica-waf-acl --region us-east-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='HostHeaderRuleStatus'].OutputValue" --output text
+# → ACTIVA - exige Host = dxxxxxxxxxxxxx.cloudfront.net
+```
+
+> No hace falta volver a tocar el stack de la Fase 2: el `WebACLArn` no cambia
+> al redesplegar la Fase 1 (el WebACL se actualiza in-place, no se recrea).
+
+---
+
+## FASE 3 — Asociar el Authorizer al método (solo CLI, sin plantilla)
+
+El Authorizer se crea en la Fase 2 pero no se asocia automáticamente al
+método (a propósito, para no romper métodos existentes en un API real).
 
 ```bash
 API_ID=$(aws cloudformation describe-stacks \
@@ -547,9 +680,16 @@ aws apigateway create-deployment \
   --region eu-west-1
 ```
 
+> 🔁 **Repite este bloque completo** cada vez que cambies el código del
+> Lambda Authorizer (`02-cloudfront-authorizer-eu-west-1.yaml`) sin cambiar el
+> `authorizerId` — el `create-deployment` final es el que hace que API Gateway
+> recoja el cambio.
+
+---
+
 ## Validación
 
-**1. Bypass bloqueado (endpoint directo, sin CloudFront):**
+**1. Bypass bloqueado (endpoint directo, sin pasar por CloudFront):**
 
 ```bash
 DIRECT_URL=$(aws cloudformation describe-stacks \
@@ -586,32 +726,27 @@ curl -i "$CF_URL"
 ```
 → Esperado: `403` (Usage Plan exige API Key)
 
-## Cierre del círculo (opcional pero recomendado)
-
-Ahora que conoces el dominio real de CloudFront, actualiza el WebACL para que la regla `EnforceHostHeader` apunte a él de verdad:
+**4. Host header incorrecto (simulando domain fronting):**
 
 ```bash
-CF_DOMAIN=$(aws cloudformation describe-stacks \
-  --stack-name practica-waf-edge --region eu-west-1 \
-  --query "Stacks[0].Outputs[?OutputKey=='CloudFrontDomain'].OutputValue" --output text \
-  | sed -E 's|https://([^/]+)/.*|\1|')
-
-aws cloudformation deploy \
-  --template-file 01-waf-us-east-1.yaml \
-  --stack-name practica-waf-acl \
-  --region us-east-1 \
-  --parameter-overrides AllowedDomain=$CF_DOMAIN RateLimitPerIP=2000
+curl -i -H "Host: otro-dominio-falso.com" -H "x-api-key: $PARTNER_A_KEY_VALUE" "$CF_URL"
 ```
+→ Esperado: `403` (regla `EnforceHostHeader` del WAF, solo si ya hiciste la FASE 2.5)
+
+---
 
 ## Troubleshooting común
 
 | Síntoma | Causa probable | Solución |
 |---|---|---|
-| `403` incluso con API Key correcta | El Authorizer con `AuthorizerResultTtlInSeconds: 0` sigue en caché de una versión anterior del código | Verifica logs en CloudWatch (`/aws/lambda/practica-waf-origin-check-authorizer`) |
-| CloudFront responde `502/504` | El `OriginRequestPolicy` no reenvía el header `x-api-key`, o el `CachePolicy` está cacheando una respuesta 403 antigua | Confirma que usas `Managed-AllViewerExceptHostHeader`; invalida caché si hace falta |
-| Deploy del WAF falla con `InvalidParameterException` sobre `Scope` | Intentaste desplegar el stack de WAF en una región distinta de `us-east-1` | El WebACL de scope `CLOUDFRONT` **solo** se puede crear en `us-east-1`, aunque el resto esté en `eu-west-1` |
-| `update-method` da `NotFoundException` | `API_ID` o `RESOURCE_ID` vacíos porque el stack de la Fase 0 no terminó de desplegar | Revisa `aws cloudformation describe-stacks --stack-name practica-waf-backend` y espera `CREATE_COMPLETE` |
-| El bypass directo NO se bloquea | Olvidaste el paso de la Fase 3 (asociar el Authorizer al método) | Repite `update-method` + `create-deployment` |
+| `403` incluso con API Key correcta | Redeploy del Authorizer sin haber corrido la FASE 3 de nuevo | Revisa logs en CloudWatch `/aws/lambda/practica-waf-origin-check-authorizer` |
+| CloudFront responde `502/504` | El `OriginRequestPolicy` no reenvía `x-api-key`, o hay una respuesta cacheada antigua | Confirma `Managed-AllViewerExceptHostHeader`; invalida caché si hace falta |
+| Deploy del WAF falla con `InvalidParameterException` sobre `Scope` | Intentaste desplegar `01-waf-us-east-1.yaml` en una región distinta de `us-east-1` | El WebACL de scope `CLOUDFRONT` **solo** se crea en `us-east-1` |
+| `EnforceHostHeader` no bloquea nada | Olvidaste la 🔁 FASE 2.5 (redeploy del WAF con `AllowedDomain` relleno) | Repite el bloque de la FASE 2.5 |
+| `update-method` da `NotFoundException` | `API_ID`/`RESOURCE_ID` vacíos porque la Fase 0 no terminó | Revisa `aws cloudformation describe-stacks --stack-name practica-waf-backend`, espera `CREATE_COMPLETE` |
+| El bypass directo NO se bloquea | Olvidaste la FASE 3 (asociar Authorizer al método) | Repite `update-method` + `create-deployment` |
+
+---
 
 ## Cleanup (obligatorio)
 
@@ -628,11 +763,8 @@ aws cloudformation delete-stack --stack-name practica-waf-backend --region eu-we
 aws cloudformation wait stack-delete-complete --stack-name practica-waf-backend --region eu-west-1
 ```
 
-> La distribución de CloudFront puede tardar varios minutos en deshabilitarse antes de poder eliminarse del todo; si el delete del stack `practica-waf-edge` se queda colgado, es normal — espera.
+> La distribución de CloudFront puede tardar varios minutos en deshabilitarse
+> antes de poder eliminarse; si el delete de `practica-waf-edge` se queda
+> colgado, es normal — espera.
 
-## Preguntas para el alumno (evaluación)
-
-1. ¿Por qué el WebACL de CloudFront debe crearse en `us-east-1` aunque el resto de la infraestructura esté en `eu-west-1`?
-2. ¿Por qué una API Key **no** es un mecanismo de autenticación fuerte, y qué la complementa aquí?
-3. Si quisieras que el Lambda Authorizer valide un JWT por partner en vez de un secreto compartido, ¿qué cambiarías en el código del Authorizer?
-4. ¿Qué pasaría si `AuthorizerResultTtlInSeconds` estuviera a 300 en vez de 0, y rotases el secreto sin esperar ese tiempo?
+---
